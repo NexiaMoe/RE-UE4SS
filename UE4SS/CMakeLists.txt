@@ -24,6 +24,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     install(TARGETS UE4SS LIBRARY DESTINATION .)
     install(FILES include/UE4SS/Mod/LinuxModApi.h DESTINATION SDK/include/UE4SS/Mod)
+    install(FILES include/UE4SS/Server/Palworld/ModApi.h DESTINATION SDK/include/UE4SS/Server/Palworld)
     return()
 endif()
 

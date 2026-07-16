@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <thread>
 #include <chrono>
 #include <unordered_set>
@@ -20,7 +22,9 @@
 #include <UE4SS/Mod/LinuxModApi.h>
 #include <UE4SS/Platform/Linux/ElfSymbolTable.hpp>
 #include <UE4SS/Platform/Linux/ModLoader.hpp>
+#include <UE4SS/Server/Palworld/BuildProfile.hpp>
 #include <UE4SS/Server/Palworld/Engine.hpp>
+#include <UE4SS/Server/Palworld/ModApi.h>
 
 static sigjmp_buf g_fault_jmp;
 static MemMap g_maps;
@@ -69,6 +73,24 @@ static std::unordered_set<void*> g_seen_functions;
 static std::unordered_map<void*, std::string> g_player_names;
 static std::unordered_map<void*, int32_t> g_pending_pal_grants;
 static RC::Linux::ModLoader g_mod_loader;
+static std::atomic<uint64_t> g_process_event_call_id{1};
+static thread_local uint32_t g_process_event_depth = 0;
+
+struct DeferredTask
+{
+    UE4SSDeferredCallbackV1 callback;
+    void* context;
+};
+static std::mutex g_deferred_mutex;
+static std::vector<DeferredTask> g_deferred_tasks;
+
+struct PalworldChatSubscriber
+{
+    UE4SSPalworldChatCallbackV1 callback;
+    void* context;
+};
+static std::mutex g_chat_subscribers_mutex;
+static std::vector<PalworldChatSubscriber> g_chat_subscribers;
 
 static auto read_safe(void* dst, uint64_t src, size_t n) -> bool
 {
@@ -441,9 +463,204 @@ struct ArrayParams
 };
 static_assert(sizeof(ArrayParams) == 0x10);
 
-static auto controller_from_handle(UE4SSControllerHandle handle) -> void*
+static constexpr int32_t MAX_PUBLIC_OBJECTS = 1000000;
+static constexpr uint32_t MAX_PROCESS_EVENT_RECURSION = 16;
+
+static auto read_object_item(int32_t index, engine::FUObjectItem& item) -> bool
 {
-    auto* controller = reinterpret_cast<void*>(static_cast<uintptr_t>(handle));
+    if (index < 0 || index >= MAX_PUBLIC_OBJECTS) { return false; }
+    auto* chunk = engine::chunk_at(index / engine::ELEMENTS_PER_CHUNK);
+    if (!chunk) { return false; }
+    return read_safe(&item, reinterpret_cast<uint64_t>(&chunk[index % engine::ELEMENTS_PER_CHUNK]), sizeof(item));
+}
+
+static auto object_handle(void* object) -> UE4SSObjectHandle
+{
+    int32_t index = -1;
+    if (!object || !read_safe(&index, reinterpret_cast<uint64_t>(object) + 0xc, sizeof(index))) { return 0; }
+    engine::FUObjectItem item{};
+    if (!read_object_item(index, item) || item.object != object) { return 0; }
+    return (static_cast<uint64_t>(static_cast<uint32_t>(item.serial_number)) << 32) |
+           static_cast<uint32_t>(index + 1);
+}
+
+static auto object_from_handle(UE4SSObjectHandle handle) -> void*
+{
+    const uint32_t encoded_index = static_cast<uint32_t>(handle);
+    if (encoded_index == 0) { return nullptr; }
+    const int32_t index = static_cast<int32_t>(encoded_index - 1);
+    engine::FUObjectItem item{};
+    if (!read_object_item(index, item) || !item.object ||
+        static_cast<uint32_t>(item.serial_number) != static_cast<uint32_t>(handle >> 32))
+    {
+        return nullptr;
+    }
+    int32_t internal_index = -1;
+    if (!read_safe(&internal_index, reinterpret_cast<uint64_t>(item.object) + 0xc, sizeof(internal_index)) ||
+        internal_index != index)
+    {
+        return nullptr;
+    }
+    return item.object;
+}
+
+static auto api_view(const UE4SSUtf8ViewV1& view) -> std::string_view
+{
+    return view.data && view.length <= 1023 ? std::string_view{view.data, view.length} : std::string_view{};
+}
+
+static auto object_matches_name(void* object, std::string_view expected) -> bool
+{
+    if (expected.empty()) { return true; }
+    char name[80] = {};
+    return object_name(object, name, sizeof(name)) && expected == name;
+}
+
+static auto host_find_loaded_object(void*, const UE4SSLoadedObjectQueryV1* query,
+                                    UE4SSObjectHandle* object_out) -> int32_t
+{
+    if (!query || query->struct_size < sizeof(UE4SSLoadedObjectQueryV1) || query->reserved != 0 || !object_out)
+    {
+        return UE4SS_MOD_INVALID_ARGUMENT;
+    }
+    const auto wanted_name = api_view(query->object_name);
+    const auto wanted_outer = api_view(query->outer_name);
+    const auto wanted_class = api_view(query->class_name);
+    if (wanted_name.empty()) { return UE4SS_MOD_INVALID_ARGUMENT; }
+
+    UE4SSObjectHandle found = 0;
+    bool ambiguous = false;
+    engine::for_each_object(MAX_PUBLIC_OBJECTS, [&](int32_t, void* object)
+    {
+        if (ambiguous || !object_matches_name(object, wanted_name)) { return; }
+        void* object_class = nullptr;
+        void* object_outer = nullptr;
+        if ((!wanted_class.empty() &&
+             (!read_safe(&object_class, reinterpret_cast<uint64_t>(object) + engine::OFF_CLASS_PRIVATE, sizeof(object_class)) ||
+              !object_matches_name(object_class, wanted_class))) ||
+            (!wanted_outer.empty() &&
+             (!read_safe(&object_outer, reinterpret_cast<uint64_t>(object) + 0x20, sizeof(object_outer)) ||
+              !object_matches_name(object_outer, wanted_outer))))
+        {
+            return;
+        }
+        const auto handle = object_handle(object);
+        if (!handle) { return; }
+        if (found) { ambiguous = true; }
+        else { found = handle; }
+    });
+    if (ambiguous) { return UE4SS_MOD_AMBIGUOUS; }
+    if (!found) { return UE4SS_MOD_NOT_FOUND; }
+    *object_out = found;
+    return UE4SS_MOD_OK;
+}
+
+static auto host_find_function(void*, UE4SSObjectHandle owner_handle, const char* name, uint32_t name_length,
+                               UE4SSObjectHandle* function_out) -> int32_t
+{
+    void* owner = object_from_handle(owner_handle);
+    auto wanted_name = name && name_length <= 1023 ? std::string_view{name, name_length} : std::string_view{};
+    if (!owner || wanted_name.empty() || !function_out) { return UE4SS_MOD_INVALID_ARGUMENT; }
+
+    UE4SSObjectHandle found = 0;
+    engine::for_each_object(MAX_PUBLIC_OBJECTS, [&](int32_t, void* object)
+    {
+        if (found || !object_matches_name(object, wanted_name)) { return; }
+        void* object_class = nullptr;
+        void* object_outer = nullptr;
+        if (!read_safe(&object_class, reinterpret_cast<uint64_t>(object) + engine::OFF_CLASS_PRIVATE, sizeof(object_class)) ||
+            !object_matches_name(object_class, "Function") ||
+            !read_safe(&object_outer, reinterpret_cast<uint64_t>(object) + 0x20, sizeof(object_outer)) || object_outer != owner)
+        {
+            return;
+        }
+        found = object_handle(object);
+    });
+    if (!found) { return UE4SS_MOD_NOT_FOUND; }
+    *function_out = found;
+    return UE4SS_MOD_OK;
+}
+
+static auto host_get_object_name(void*, UE4SSObjectHandle handle, char* buffer, uint32_t capacity,
+                                 uint32_t* length_out) -> int32_t
+{
+    void* object = object_from_handle(handle);
+    if (!object || !length_out) { return UE4SS_MOD_INVALID_HANDLE; }
+    char name[80] = {};
+    if (!object_name(object, name, sizeof(name))) { return UE4SS_MOD_ENGINE_FAILURE; }
+    const uint32_t length = static_cast<uint32_t>(std::strlen(name));
+    *length_out = length;
+    if (!buffer || capacity <= length) { return UE4SS_MOD_BUFFER_TOO_SMALL; }
+    std::memcpy(buffer, name, length + 1);
+    return UE4SS_MOD_OK;
+}
+
+static auto related_object(UE4SSObjectHandle handle, uint64_t offset, UE4SSObjectHandle* related_out) -> int32_t
+{
+    void* object = object_from_handle(handle);
+    if (!object || !related_out) { return UE4SS_MOD_INVALID_HANDLE; }
+    void* related = nullptr;
+    if (!read_safe(&related, reinterpret_cast<uint64_t>(object) + offset, sizeof(related)))
+    {
+        return UE4SS_MOD_ENGINE_FAILURE;
+    }
+    if (!related)
+    {
+        *related_out = 0;
+        return UE4SS_MOD_OK;
+    }
+    *related_out = object_handle(related);
+    return *related_out ? UE4SS_MOD_OK : UE4SS_MOD_INVALID_HANDLE;
+}
+
+static auto host_get_object_class(void*, UE4SSObjectHandle handle, UE4SSObjectHandle* class_out) -> int32_t
+{
+    return related_object(handle, engine::OFF_CLASS_PRIVATE, class_out);
+}
+
+static auto host_get_object_outer(void*, UE4SSObjectHandle handle, UE4SSObjectHandle* outer_out) -> int32_t
+{
+    return related_object(handle, 0x20, outer_out);
+}
+
+static auto host_invoke_process_event(void*, UE4SSObjectHandle object_handle_value, UE4SSObjectHandle function_handle,
+                                      void* parameters, uint32_t) -> int32_t
+{
+    if (g_process_event_depth == 0) { return UE4SS_MOD_WRONG_THREAD; }
+    if (g_process_event_depth >= MAX_PROCESS_EVENT_RECURSION) { return UE4SS_MOD_RECURSION_LIMIT; }
+    void* object = object_from_handle(object_handle_value);
+    void* function = object_from_handle(function_handle);
+    if (!object || !function) { return UE4SS_MOD_INVALID_HANDLE; }
+    void* function_class = nullptr;
+    if (!read_safe(&function_class, reinterpret_cast<uint64_t>(function) + engine::OFF_CLASS_PRIVATE, sizeof(function_class)) ||
+        !object_matches_name(function_class, "Function"))
+    {
+        return UE4SS_MOD_INVALID_ARGUMENT;
+    }
+    return call_process_event(object, function, parameters) ? UE4SS_MOD_OK : UE4SS_MOD_ENGINE_FAILURE;
+}
+
+static auto host_defer(void*, UE4SSDeferredCallbackV1 callback, void* callback_context) -> int32_t
+{
+    if (!callback) { return UE4SS_MOD_INVALID_ARGUMENT; }
+    std::lock_guard lock{g_deferred_mutex};
+    g_deferred_tasks.push_back({callback, callback_context});
+    return UE4SS_MOD_QUEUED;
+}
+
+static void drain_deferred_tasks()
+{
+    std::vector<DeferredTask> tasks;
+    {
+        std::lock_guard lock{g_deferred_mutex};
+        tasks.swap(g_deferred_tasks);
+    }
+    for (const auto& task : tasks) { task.callback(task.context); }
+}
+
+static auto controller_from_handle(UE4SSObjectHandle handle) -> void*
+{
+    auto* controller = object_from_handle(handle);
     void* vtable = nullptr;
     if (!controller || !read_safe(&vtable, reinterpret_cast<uint64_t>(controller), sizeof(vtable)) ||
         reinterpret_cast<uint64_t>(vtable) != g_pal_player_controller_vt_addr + 16)
@@ -470,7 +687,7 @@ static void host_log(void*, uint32_t level, const char* text, uint32_t length)
     log_line("[mod:%s] %.*s\n", label, static_cast<int>(length), text ? text : "");
 }
 
-static auto host_grant_exp(void*, UE4SSControllerHandle caller_handle,
+static auto host_grant_exp(void*, UE4SSObjectHandle caller_handle,
                            const char* target, uint32_t target_length, int32_t amount) -> int32_t
 {
     void* caller = controller_from_handle(caller_handle);
@@ -484,7 +701,7 @@ static auto host_grant_exp(void*, UE4SSControllerHandle caller_handle,
     {
         read_safe(&player_character, reinterpret_cast<uint64_t>(target_controller) + 0x2d0, sizeof(player_character));
     }
-    if (!player_character) { return UE4SS_MOD_TARGET_NOT_FOUND; }
+    if (!player_character) { return UE4SS_MOD_NOT_FOUND; }
     if (!g_pal_utility_cdo || !g_fn_get_exp_database || !g_fn_add_party_exp) { return UE4SS_MOD_UNAVAILABLE; }
 
     struct { void* world_context; void* return_value; } database_params{caller, nullptr};
@@ -511,10 +728,10 @@ static auto host_grant_exp(void*, UE4SSControllerHandle caller_handle,
     return UE4SS_MOD_OK;
 }
 
-static auto host_grant_item(void*, UE4SSControllerHandle caller_handle,
+static auto host_grant_item(void*, UE4SSObjectHandle caller_handle,
                             const char* target, uint32_t target_length,
                             const char* item_id, uint32_t item_id_length, int32_t count,
-                            UE4SSItemGrantResultV1* result) -> int32_t
+                            UE4SSPalworldItemGrantResultV1* result) -> int32_t
 {
     void* caller = controller_from_handle(caller_handle);
     auto player_name = api_string(target, target_length);
@@ -527,7 +744,7 @@ static auto host_grant_item(void*, UE4SSControllerHandle caller_handle,
     }
 
     void* target_controller = find_player_controller(player_name);
-    if (!target_controller) { return UE4SS_MOD_TARGET_NOT_FOUND; }
+    if (!target_controller) { return UE4SS_MOD_NOT_FOUND; }
     uint32_t item_index = 0;
     if (!make_name(item_name, item_index)) { return UE4SS_MOD_INVALID_ARGUMENT; }
 
@@ -552,7 +769,7 @@ static auto host_grant_item(void*, UE4SSControllerHandle caller_handle,
     } params{item_index, 0, count, 0, {}, 0.0f, 1, 0xff};
     call_process_event(inventory_data, g_fn_add_item_internal, &params);
     call_process_event(inventory_data, g_fn_count_item_num, &after);
-    if (result && result->struct_size >= sizeof(UE4SSItemGrantResultV1))
+    if (result && result->struct_size >= sizeof(UE4SSPalworldItemGrantResultV1))
     {
         result->before_count = before.return_value;
         result->after_count = after.return_value;
@@ -565,7 +782,7 @@ static auto host_grant_item(void*, UE4SSControllerHandle caller_handle,
     return UE4SS_MOD_OK;
 }
 
-static auto host_grant_pal(void*, UE4SSControllerHandle caller_handle,
+static auto host_grant_pal(void*, UE4SSObjectHandle caller_handle,
                            const char* target, uint32_t target_length,
                            const char* pal_id, uint32_t pal_id_length, int32_t level, int32_t count) -> int32_t
 {
@@ -580,7 +797,7 @@ static auto host_grant_pal(void*, UE4SSControllerHandle caller_handle,
     if (!g_fn_create_otomo_by_name_list) { return UE4SS_MOD_UNAVAILABLE; }
 
     void* target_controller = find_player_controller(player_name);
-    if (!target_controller) { return UE4SS_MOD_TARGET_NOT_FOUND; }
+    if (!target_controller) { return UE4SS_MOD_NOT_FOUND; }
     uint32_t pal_index = 0;
     if (!make_name(pal_name, pal_index)) { return UE4SS_MOD_INVALID_ARGUMENT; }
 
@@ -600,7 +817,7 @@ static auto host_grant_pal(void*, UE4SSControllerHandle caller_handle,
     return UE4SS_MOD_QUEUED;
 }
 
-static auto host_teleport(void*, UE4SSControllerHandle caller_handle, float x, float y, float z) -> int32_t
+static auto host_teleport(void*, UE4SSObjectHandle caller_handle, float x, float y, float z) -> int32_t
 {
     void* caller = controller_from_handle(caller_handle);
     if (!caller) { return UE4SS_MOD_INVALID_ARGUMENT; }
@@ -632,6 +849,58 @@ static auto host_teleport(void*, UE4SSControllerHandle caller_handle, float x, f
     std::array<float, 3> params{x, y, z};
     call_process_event(cheat_manager, g_fn_teleport, params.data());
     log_line("[poc] teleported to %.2f %.2f %.2f\n", x, y, z);
+    return UE4SS_MOD_OK;
+}
+
+static auto palworld_subscribe_chat(void*, UE4SSPalworldChatCallbackV1 callback, void* callback_context) -> int32_t
+{
+    if (!callback) { return UE4SS_MOD_INVALID_ARGUMENT; }
+    std::lock_guard lock{g_chat_subscribers_mutex};
+    g_chat_subscribers.push_back({callback, callback_context});
+    return UE4SS_MOD_OK;
+}
+
+static auto dispatch_palworld_chat(UE4SSObjectHandle sender, uint32_t sender_flags, std::string_view message) -> bool
+{
+    std::vector<PalworldChatSubscriber> subscribers;
+    {
+        std::lock_guard lock{g_chat_subscribers_mutex};
+        subscribers = g_chat_subscribers;
+    }
+    const UE4SSPalworldChatEventV1 event{
+        .struct_size = sizeof(UE4SSPalworldChatEventV1),
+        .sender_flags = sender_flags,
+        .sender = sender,
+        .message = {message.data(), static_cast<uint32_t>(message.size()), 0},
+    };
+    for (const auto& subscriber : subscribers)
+    {
+        if (subscriber.callback(subscriber.context, &event) == UE4SS_PALWORLD_CHAT_CONSUME) { return true; }
+    }
+    return false;
+}
+
+static const UE4SSPalworldExtensionV1 g_palworld_extension{
+    .api_version = UE4SS_PALWORLD_EXTENSION_API_VERSION,
+    .struct_size = sizeof(UE4SSPalworldExtensionV1),
+    .extension_context = nullptr,
+    .subscribe_chat = &palworld_subscribe_chat,
+    .grant_exp = &host_grant_exp,
+    .grant_item = &host_grant_item,
+    .grant_pal = &host_grant_pal,
+    .teleport = &host_teleport,
+};
+
+static auto host_get_extension(void*, const char* extension_id, uint32_t extension_id_length,
+                               uint32_t extension_api_version, const void** extension_out) -> int32_t
+{
+    if (!extension_id || !extension_out) { return UE4SS_MOD_INVALID_ARGUMENT; }
+    const std::string_view id{extension_id, extension_id_length};
+    if (id != UE4SS_PALWORLD_EXTENSION_ID || extension_api_version != UE4SS_PALWORLD_EXTENSION_API_VERSION)
+    {
+        return UE4SS_MOD_NOT_FOUND;
+    }
+    *extension_out = &g_palworld_extension;
     return UE4SS_MOD_OK;
 }
 
@@ -682,6 +951,12 @@ struct HookEntry
 static HookEntry g_hooks[4];
 static int g_hook_count = 0;
 
+struct ProcessEventDepthGuard
+{
+    ProcessEventDepthGuard() { ++g_process_event_depth; }
+    ~ProcessEventDepthGuard() { --g_process_event_depth; }
+};
+
 static void hook_processevent(void* self, void* function, void* parms)
 {
     engine::processevent_t orig = g_hooks[0].orig;
@@ -694,6 +969,30 @@ static void hook_processevent(void* self, void* function, void* parms)
             break;
         }
     }
+    if (!orig) { return; }
+    ProcessEventDepthGuard depth_guard;
+    if (g_process_event_depth > MAX_PROCESS_EVENT_RECURSION)
+    {
+        orig(self, function, parms);
+        return;
+    }
+    if (g_process_event_depth == 1) { drain_deferred_tasks(); }
+
+    const uint64_t call_id = g_process_event_call_id.fetch_add(1, std::memory_order_relaxed);
+    UE4SSProcessEventV1 mod_event{
+        .struct_size = sizeof(UE4SSProcessEventV1),
+        .phase = UE4SS_PROCESS_EVENT_PRE,
+        .flags = 0,
+        .recursion_depth = g_process_event_depth,
+        .call_id = call_id,
+        .object = object_handle(self),
+        .function = object_handle(function),
+        .parameters = parms,
+        .parameters_size = 0,
+        .reserved = 0,
+    };
+    g_mod_loader.dispatch_process_event(mod_event);
+
     uint32_t flags = 0;
     read_safe(&flags, reinterpret_cast<uint64_t>(function) + 0xb0, 4);
     bool is_server_rpc = (flags & 0x200000) != 0;
@@ -727,9 +1026,12 @@ static void hook_processevent(void* self, void* function, void* parms)
     }
     if (is_chat_event && has_str)
     {
-        const uint32_t sender_flags = is_admin(self) ? UE4SS_MOD_SENDER_ADMIN : 0;
-        if (g_mod_loader.dispatch_chat(reinterpret_cast<UE4SSControllerHandle>(self), sender_flags, strbuf))
+        const uint32_t sender_flags = is_admin(self) ? UE4SS_PALWORLD_SENDER_ADMIN : 0;
+        if (dispatch_palworld_chat(object_handle(self), sender_flags, strbuf))
         {
+            mod_event.phase = UE4SS_PROCESS_EVENT_POST;
+            mod_event.flags = UE4SS_PROCESS_EVENT_ORIGINAL_SKIPPED;
+            g_mod_loader.dispatch_process_event(mod_event, true);
             return;
         }
     }
@@ -738,6 +1040,8 @@ static void hook_processevent(void* self, void* function, void* parms)
     {
         finish_pending_pal_grant(self, parms);
     }
+    mod_event.phase = UE4SS_PROCESS_EVENT_POST;
+    g_mod_loader.dispatch_process_event(mod_event, true);
 }
 
 static auto fully_mapped(uint64_t addr, uint64_t size) -> bool
@@ -906,6 +1210,17 @@ static void poc_thread()
         log_line("[poc] failed to parse dynsym\n");
         return;
     }
+    const auto* build = RC::Palworld::find_build(table.build_id, table.file_size);
+    if (!build)
+    {
+        log_line("[UE4SS] unsupported PalServer build: build-id=%s size=%lu; refusing build-specific initialization\n",
+                 table.build_id.empty() ? "unavailable" : table.build_id.c_str(),
+                 static_cast<unsigned long>(table.file_size));
+        return;
+    }
+    log_line("[UE4SS] recognized PalServer %.*s: build-id=%s size=%lu\n",
+             static_cast<int>(build->game_version.size()), build->game_version.data(),
+             table.build_id.c_str(), static_cast<unsigned long>(table.file_size));
     log_line("[poc] resolved %zu dynamic symbols\n", table.symbols.size());
     g_namer.build(table);
 
@@ -953,15 +1268,19 @@ static void poc_thread()
     enumerate_classes();
     resolve_admin_functions();
 
-    static const UE4SSLinuxHostV1 host_api{
+    static const UE4SSLinuxHostV2 host_api{
         .api_version = UE4SS_LINUX_MOD_API_VERSION,
-        .struct_size = sizeof(UE4SSLinuxHostV1),
+        .struct_size = sizeof(UE4SSLinuxHostV2),
         .host_context = nullptr,
         .log = &host_log,
-        .grant_exp = &host_grant_exp,
-        .grant_item = &host_grant_item,
-        .grant_pal = &host_grant_pal,
-        .teleport = &host_teleport,
+        .find_loaded_object = &host_find_loaded_object,
+        .find_function = &host_find_function,
+        .get_object_name = &host_get_object_name,
+        .get_object_class = &host_get_object_class,
+        .get_object_outer = &host_get_object_outer,
+        .invoke_process_event = &host_invoke_process_event,
+        .defer = &host_defer,
+        .get_extension = &host_get_extension,
     };
     g_mod_loader.load(std::filesystem::current_path() / "Mods", host_api);
 

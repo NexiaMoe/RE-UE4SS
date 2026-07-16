@@ -16,7 +16,7 @@ namespace
         return text;
     }
 
-    auto log(const UE4SSLinuxHostV1& host, uint32_t level, std::string_view text) -> void
+    auto log(const UE4SSLinuxHostV2& host, uint32_t level, std::string_view text) -> void
     {
         if (host.log)
         {
@@ -86,7 +86,7 @@ namespace RC::Linux
         }
     }
 
-    auto ModLoader::load(const std::filesystem::path& mods_directory, const UE4SSLinuxHostV1& host) -> void
+    auto ModLoader::load(const std::filesystem::path& mods_directory, const UE4SSLinuxHostV2& host) -> void
     {
         std::error_code error;
         if (!std::filesystem::is_directory(mods_directory, error))
@@ -115,7 +115,7 @@ namespace RC::Linux
             }
 
             dlerror();
-            auto init = reinterpret_cast<UE4SSLinuxModInitV1>(dlsym(module, UE4SS_LINUX_MOD_INIT_SYMBOL));
+            auto init = reinterpret_cast<UE4SSLinuxModInitV2>(dlsym(module, UE4SS_LINUX_MOD_INIT_SYMBOL));
             const char* symbol_error = dlerror();
             if (!init || symbol_error)
             {
@@ -124,14 +124,14 @@ namespace RC::Linux
                 continue;
             }
 
-            UE4SSLinuxModV1 api{};
+            UE4SSLinuxModV2 api{};
             api.api_version = UE4SS_LINUX_MOD_API_VERSION;
             api.struct_size = sizeof(api);
             const int32_t status = init(&host, &api);
             if (status != UE4SS_MOD_OK || api.api_version != UE4SS_LINUX_MOD_API_VERSION ||
-                api.struct_size < sizeof(UE4SSLinuxModV1))
+                api.struct_size < sizeof(UE4SSLinuxModV2))
             {
-                log(host, UE4SS_MOD_LOG_ERROR, "Mod " + name + " rejected Linux mod API v1");
+                log(host, UE4SS_MOD_LOG_ERROR, "Mod " + name + " rejected Linux mod API v2");
                 dlclose(module);
                 continue;
             }
@@ -141,22 +141,19 @@ namespace RC::Linux
         }
     }
 
-    auto ModLoader::dispatch_chat(UE4SSControllerHandle sender, uint32_t sender_flags, std::string_view message) const -> bool
+    auto ModLoader::dispatch_process_event(const UE4SSProcessEventV1& event, bool reverse) const -> void
     {
-        const UE4SSChatEventV1 event{
-            .struct_size = sizeof(UE4SSChatEventV1),
-            .sender_flags = sender_flags,
-            .sender = sender,
-            .message = message.data(),
-            .message_length = static_cast<uint32_t>(message.size()),
-        };
+        if (reverse)
+        {
+            for (auto mod = m_mods.rbegin(); mod != m_mods.rend(); ++mod)
+            {
+                if (mod->api.on_process_event) { mod->api.on_process_event(mod->api.mod_context, &event); }
+            }
+            return;
+        }
         for (const auto& mod : m_mods)
         {
-            if (mod.api.on_chat && mod.api.on_chat(mod.api.mod_context, &event) == UE4SS_MOD_CHAT_CONSUME)
-            {
-                return true;
-            }
+            if (mod.api.on_process_event) { mod.api.on_process_event(mod.api.mod_context, &event); }
         }
-        return false;
     }
 }

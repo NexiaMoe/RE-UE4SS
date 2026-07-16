@@ -15,15 +15,15 @@ namespace RC::Linux
     public:
         ~ModLoader();
 
-        auto load(const std::filesystem::path& mods_directory, const UE4SSLinuxHostV1& host) -> void;
-        auto dispatch_chat(UE4SSControllerHandle sender, uint32_t sender_flags, std::string_view message) const -> bool;
+        auto load(const std::filesystem::path& mods_directory, const UE4SSLinuxHostV2& host) -> void;
+        auto dispatch_process_event(const UE4SSProcessEventV1& event, bool reverse = false) const -> void;
 
     private:
         struct LoadedMod
         {
             std::string name;
             void* module{};
-            UE4SSLinuxModV1 api{};
+            UE4SSLinuxModV2 api{};
         };
 
         std::vector<LoadedMod> m_mods;
