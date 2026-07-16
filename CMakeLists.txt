@@ -1,13 +1,22 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(UE4SSMonorepo)
+project(UE4SSMonorepo LANGUAGES C CXX)
 
 # Basic setup
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-enable_language(CXX ASM_MASM)
+if(WIN32)
+    enable_language(ASM_MASM)
+endif()
+
+# The first Linux milestone is an injected dedicated-server runtime. Keep it
+# isolated from the Windows-only dependency graph until the core is portable.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory("UE4SS")
+    return()
+endif()
 include(CheckIPOSupported)
 include(GNUInstallDirs)
 

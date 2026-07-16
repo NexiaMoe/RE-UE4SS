@@ -3,6 +3,30 @@ project(UE4SS)
 
 message("Configuring UE4SS")
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(UE4SS SHARED
+        src/Platform/Linux/ModLoader.cpp
+        src/Platform/Linux/PalworldServer.cpp
+    )
+    target_compile_features(UE4SS PUBLIC cxx_std_23)
+    target_compile_options(UE4SS PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra)
+    target_include_directories(UE4SS PRIVATE include)
+    target_link_libraries(UE4SS PRIVATE pthread ${CMAKE_DL_LIBS})
+    set_target_properties(UE4SS PROPERTIES
+        OUTPUT_NAME "UE4SS"
+        POSITION_INDEPENDENT_CODE ON
+    )
+
+    add_executable(UE4SSSymbolDump src/Programs/LinuxSymbolDump.cpp)
+    target_compile_features(UE4SSSymbolDump PRIVATE cxx_std_23)
+    target_compile_options(UE4SSSymbolDump PRIVATE -Wall -Wextra)
+    target_include_directories(UE4SSSymbolDump PRIVATE include)
+
+    install(TARGETS UE4SS LIBRARY DESTINATION .)
+    install(FILES include/UE4SS/Mod/LinuxModApi.h DESTINATION SDK/include/UE4SS/Mod)
+    return()
+endif()
+
 # Add proxy generator subproject
 add_subdirectory("proxy_generator")
 

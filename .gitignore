@@ -38,6 +38,10 @@ Intermediates/
 
 # standard cmake build directory
 /build
+/linux-poc/
+/UE4SS/assets/Palworld/
+/tools/palworld/
+__pycache__/
 
 # Others
 *.tlog
